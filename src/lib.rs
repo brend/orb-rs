@@ -468,3 +468,8 @@ impl World {
         Ok(entry.and_then(|entry| typed_pool_mut::<T>(entry).remove(entity)))
     }
 }
+
+pub mod game;
+
+#[cfg(target_arch = "wasm32")]
+pub mod browser;

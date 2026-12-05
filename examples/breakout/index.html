@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Breakout · Orb</title>
+<style>
+  * { box-sizing: border-box }
+  body { margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 24px; background: #f2ecdc; color: #17252a; font-family: "Barlow", system-ui, sans-serif }
+  main { width: min(100%, 720px) }
+  h1 { margin: 0 0 .18em; font-size: clamp(42px, 9vw, 88px); letter-spacing: -.075em; line-height: 1 }
+  canvas { display: block; width: 100%; height: auto; background: #101c25; border: 6px solid #29383c; border-radius: 6px }
+  canvas:focus-visible { outline: 2px solid #337176; outline-offset: 3px }
+  p { margin: 16px 0 0; font-size: 15px }
+  kbd { font: bold .9em monospace; padding: 2px 6px; border: 1px solid #a7aaa0; border-radius: 4px }
+</style>
+<main>
+<h1>Breakout</h1>
+<canvas width="640" height="480" tabindex="0" aria-label="Breakout board" aria-describedby="controls"></canvas>
+<p id="controls"><kbd>←</kbd> <kbd>→</kbd> Move paddle &nbsp; <kbd>Space</kbd> Serve or restart</p>
+<p id="error" role="alert" hidden></p>
+</main>
+<script type="module">
+import { startGame } from "../../web/orb.js";
+const canvas = document.querySelector("canvas");
+try {
+  await startGame(canvas, "../../target/wasm32-unknown-unknown/release/examples/breakout.wasm",
+    { updateHz: 120, keys: ["ArrowLeft", "ArrowRight", "Space"] });
+  canvas.focus({ preventScroll: true });
+} catch (error) {
+  const output = document.querySelector("#error");
+  output.hidden = false;
+  output.textContent = "Breakout could not start. " + error.message;
+}
+</script>
+</html>
