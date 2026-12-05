@@ -197,3 +197,67 @@ fn destroying_an_entity_clears_all_its_components_before_slot_reuse() {
     assert_eq!(world.get::<Position>(old), None);
     assert_eq!(world.get::<Health>(old), None);
 }
+
+#[test]
+fn mutating_and_removing_a_component_preserves_other_components() {
+    let mut world = World::new();
+    let first = world.create();
+    let second = world.create();
+    world.add(first, String::from("red")).unwrap();
+    world.add(first, 42_u32).unwrap();
+    world.add(second, String::from("blue")).unwrap();
+
+    assert!(world.has::<String>(first));
+    world.get_mut::<String>(first).unwrap().push('!');
+    assert_eq!(world.get::<String>(first).unwrap(), "red!");
+    assert_eq!(
+        world.remove::<String>(first).unwrap().as_deref(),
+        Some("red!")
+    );
+
+    assert!(!world.has::<String>(first));
+    assert!(world.get_mut::<String>(first).is_none());
+    assert_eq!(world.remove::<String>(first).unwrap(), None);
+    assert_eq!(world.get::<u32>(first), Some(&42));
+    assert_eq!(world.get::<String>(second).unwrap(), "blue");
+}
+
+#[test]
+fn looking_up_or_removing_an_unregistered_type_leaves_the_registry_empty() {
+    let mut world = World::new();
+    let live = world.create();
+
+    assert_eq!(world.get::<u32>(live), None);
+    assert!(world.get_mut::<u32>(live).is_none());
+    assert!(!world.has::<u32>(live));
+    assert_eq!(world.remove::<u32>(live).unwrap(), None);
+    assert!(world.pools.is_empty());
+}
+
+#[test]
+fn world_component_operations_reject_dead_stale_and_foreign_handles() {
+    let mut world = World::new();
+    let stale = world.create();
+    world.destroy(stale);
+    assert!(world.add(stale, 1_u32).is_err());
+    assert!(world.remove::<u32>(stale).is_err());
+    assert!(world.pools.is_empty());
+
+    let live = world.create();
+    world.add(live, 7_u32).unwrap();
+    let mut other_world = World::new();
+    let other = other_world.create();
+    other_world.destroy(other);
+    let foreign = other_world.create();
+    assert_eq!(foreign.slot, live.slot);
+    assert_eq!(foreign.generation, live.generation);
+
+    for invalid in [stale, foreign] {
+        assert!(world.add(invalid, 99_u32).is_err());
+        assert!(world.remove::<u32>(invalid).is_err());
+        assert_eq!(world.get::<u32>(invalid), None);
+        assert!(world.get_mut::<u32>(invalid).is_none());
+        assert!(!world.has::<u32>(invalid));
+        assert_eq!(world.get::<u32>(live), Some(&7));
+    }
+}
