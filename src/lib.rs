@@ -265,6 +265,80 @@ impl<'w, A: 'static, B: 'static, C: 'static> ReadQuery<'w> for (A, B, C) {
     }
 }
 
+/// A tuple of component types that can be borrowed together for mutation.
+pub trait WriteQuery<'w> {
+    type Row;
+    fn iter_mut(world: &'w mut World) -> impl Iterator<Item = Self::Row>;
+}
+
+impl<'w, A: 'static> WriteQuery<'w> for (A,) {
+    type Row = (Entity, &'w mut A);
+
+    fn iter_mut(world: &'w mut World) -> impl Iterator<Item = Self::Row> {
+        world
+            .pools
+            .get_mut(&TypeId::of::<A>())
+            .into_iter()
+            .flat_map(|entry| {
+                let pool = typed_pool_mut::<A>(entry);
+                pool.entities.iter().copied().zip(&mut pool.values)
+            })
+    }
+}
+
+fn typed_pool_mut<T: 'static>(entry: &mut Box<dyn ErasedPool>) -> &mut Pool<T> {
+    let pool: &mut dyn Any = entry.as_mut();
+    pool.downcast_mut()
+        .expect("component type must match its pool")
+}
+
+// Taking each dense entry once lets callers retain multiple rows simultaneously.
+fn indexed_values_mut<'w, T>(
+    pool: &'w mut Pool<T>,
+) -> (&'w [Entity], impl FnMut(Entity) -> Option<&'w mut T>) {
+    let sparse = &pool.sparse;
+    let entities = pool.entities.as_slice();
+    let mut values: Vec<_> = pool.values.iter_mut().map(Some).collect();
+    (entities, move |entity| {
+        let i = sparse.get(entity.slot).copied().flatten()?;
+        if entities[i] != entity {
+            return None;
+        }
+        values[i].take()
+    })
+}
+
+macro_rules! impl_write_join {
+    ($(($ty:ident, $pool:ident, $take:ident)),+) => {
+        impl<'w, $($ty: 'static),+> WriteQuery<'w> for ($($ty,)+) {
+            type Row = (Entity, $(&'w mut $ty),+);
+
+            fn iter_mut(world: &'w mut World) -> impl Iterator<Item = Self::Row> {
+                let keys = [$(TypeId::of::<$ty>()),+];
+                for (i, key) in keys.iter().enumerate() {
+                    assert!(!keys[..i].contains(key), "mutable queries require distinct component types");
+                }
+                let pools = world.pools.get_disjoint_mut(keys.each_ref());
+                let joined = match pools {
+                    [$(Some($pool)),+] => Some(($(indexed_values_mut(typed_pool_mut::<$ty>($pool)),)+)),
+                    _ => None,
+                };
+                joined.into_iter().flat_map(|($(($pool, mut $take),)+)| {
+                    // Match read-query order, including the last pool winning ties.
+                    let candidates = [$($pool),+].into_iter().rev()
+                        .min_by_key(|entities| entities.len()).unwrap();
+                    candidates.iter().filter_map(move |&entity| {
+                        Some((entity, $($take(entity)?),+))
+                    })
+                })
+            }
+        }
+    };
+}
+
+impl_write_join!((A, a, take_a), (B, b, take_b));
+impl_write_join!((A, a, take_a), (B, b, take_b), (C, c, take_c));
+
 impl World {
     pub fn new() -> Self {
         Self {
@@ -302,10 +376,7 @@ impl World {
             .pools
             .entry(TypeId::of::<T>())
             .or_insert_with(|| Box::new(Pool::<T>::new()));
-        let pool: &mut dyn Any = entry.as_mut();
-        pool.downcast_mut::<Pool<T>>()
-            .expect("component type must match its pool")
-            .add(entity, value);
+        typed_pool_mut::<T>(entry).add(entity, value);
         Ok(())
     }
 
@@ -334,6 +405,26 @@ impl World {
         }
     }
 
+    /// Mutably borrow one, two, or three distinct components per matching entity.
+    ///
+    /// ```
+    /// use orb_rs::World;
+    /// let mut world = World::new();
+    /// let entity = world.create();
+    /// world.add(entity, 5_i32).unwrap();
+    /// world.add(entity, 2_u8).unwrap();
+    /// for (_, position, velocity) in world.query_mut::<(i32, u8)>() {
+    ///     *position += i32::from(*velocity);
+    /// }
+    /// assert_eq!(world.get::<i32>(entity), Some(&7));
+    /// ```
+    ///
+    /// # Panics
+    /// Panics if the tuple repeats a component type.
+    pub fn query_mut<'w, Q: WriteQuery<'w>>(&'w mut self) -> impl Iterator<Item = Q::Row> {
+        Q::iter_mut(self)
+    }
+
     pub fn query1<T: 'static>(&self) -> impl Iterator<Item = (Entity, &T)> {
         self.pool::<T>()
             .into_iter()
@@ -360,10 +451,7 @@ impl World {
         }
 
         let entry = self.pools.get_mut(&TypeId::of::<T>())?;
-        let pool: &mut dyn Any = entry.as_mut();
-        pool.downcast_mut::<Pool<T>>()
-            .expect("component type must match its pool")
-            .get_mut(entity)
+        typed_pool_mut::<T>(entry).get_mut(entity)
     }
 
     pub fn has<T: 'static>(&self, entity: Entity) -> bool {
@@ -377,15 +465,6 @@ impl World {
 
         let entry = self.pools.get_mut(&TypeId::of::<T>());
 
-        match entry {
-            None => Ok(None),
-            Some(entry) => {
-                let pool: &mut dyn Any = entry.as_mut();
-                let pool = pool
-                    .downcast_mut::<Pool<T>>()
-                    .expect("component type must match its pool");
-                Ok(pool.remove(entity))
-            }
-        }
+        Ok(entry.and_then(|entry| typed_pool_mut::<T>(entry).remove(entity)))
     }
 }
