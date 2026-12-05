@@ -1,4 +1,4 @@
-use super::{Entity, Pool};
+use super::{Entity, Pool, World};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 fn entity(slot: usize) -> Entity {
@@ -19,7 +19,7 @@ fn inserting_into_a_gap_and_replacing_preserve_dense_order() {
     pool.add(high, String::from("replacement"));
     pool.get_mut(low).unwrap().push('!');
 
-    assert_eq!(pool.entites(), &[high, low]);
+    assert_eq!(pool.entities(), &[high, low]);
     assert_eq!(pool.values.len(), 2);
     assert_eq!(pool.get(high).map(String::as_str), Some("replacement"));
     assert_eq!(pool.get(low).map(String::as_str), Some("second!"));
@@ -54,7 +54,7 @@ fn occupied_slots_reject_stale_and_foreign_handles_before_mutation() {
         assert_eq!(pool.get_mut(other), None);
         assert_eq!(pool.remove(other), None);
         assert!(catch_unwind(AssertUnwindSafe(|| pool.add(other, 99))).is_err());
-        assert_eq!(pool.entites(), &[live]);
+        assert_eq!(pool.entities(), &[live]);
         assert_eq!(pool.values, [42]);
         assert_eq!(pool.get(live), Some(&42));
     }
@@ -79,8 +79,8 @@ fn every_removal_order_preserves_survivors_and_clears_the_empty_pool() {
             let removed = handles[index];
             assert_eq!(pool.remove(removed), Some(removed.slot));
             assert_eq!(pool.remove(removed), None);
-            assert_eq!(pool.entites().len(), handles.len() - step - 1);
-            assert_eq!(pool.values.len(), pool.entites().len());
+            assert_eq!(pool.entities().len(), handles.len() - step - 1);
+            assert_eq!(pool.values.len(), pool.entities().len());
             for &pending in &order[step + 1..] {
                 let survivor = handles[pending];
                 assert!(pool.has(survivor));
@@ -104,5 +104,96 @@ fn a_recycled_slot_can_be_reused_after_removal() {
     pool.add(fresh, 2);
     assert_eq!(pool.remove(old), None);
     assert_eq!(pool.get(fresh), Some(&2));
-    assert_eq!(pool.entites(), &[fresh]);
+    assert_eq!(pool.entities(), &[fresh]);
+}
+
+#[test]
+fn destroying_twice_recycles_a_slot_only_once() {
+    let mut world = World::new();
+    let old = world.create();
+    assert!(world.is_alive(old));
+    world.destroy(old);
+    assert!(!world.is_alive(old));
+    world.destroy(old);
+
+    let fresh = world.create();
+    assert_eq!(fresh.slot, old.slot);
+    assert_eq!(fresh.generation, old.generation + 1);
+    world.destroy(old);
+    let other = world.create();
+    assert_ne!(other.slot, fresh.slot);
+    assert!(world.is_alive(fresh));
+    assert!(world.is_alive(other));
+    assert!(!world.is_alive(old));
+}
+
+#[test]
+fn foreign_and_out_of_range_handles_leave_the_world_intact() {
+    let mut first = World::new();
+    let mut second = World::new();
+    let own = first.create();
+    let foreign = second.create();
+    assert_eq!(own.slot, foreign.slot);
+    assert_eq!(own.generation, foreign.generation);
+    for invalid in [
+        foreign,
+        Entity {
+            slot: usize::MAX,
+            ..own
+        },
+    ] {
+        assert!(!first.is_alive(invalid));
+        first.destroy(invalid);
+    }
+    assert_ne!(first.create().slot, own.slot);
+    assert!(first.is_alive(own));
+    assert!(second.is_alive(foreign));
+}
+
+#[test]
+fn a_slot_at_its_final_generation_is_retired() {
+    let mut world = World::new();
+    let initial = world.create();
+    // Reach the rollover boundary without cycling the slot u64::MAX times.
+    world.entities.entities[initial.slot].generation = u64::MAX - 1;
+    world.destroy(Entity {
+        generation: u64::MAX - 1,
+        ..initial
+    });
+    let last = world.create();
+    assert_eq!(last.slot, initial.slot);
+    assert_eq!(last.generation, u64::MAX);
+    world.destroy(last);
+    assert!(!world.is_alive(last));
+    assert_ne!(world.create().slot, last.slot);
+    assert!(!world.is_alive(initial));
+}
+
+#[test]
+fn destroying_an_entity_clears_all_its_components_before_slot_reuse() {
+    #[derive(Debug, PartialEq)]
+    struct Position(i32);
+    #[derive(Debug, PartialEq)]
+    struct Health(u32);
+
+    let mut world = World::new();
+    let old = world.create();
+    world.add(old, Position(3)).unwrap();
+    world.add(old, Health(10)).unwrap();
+    assert_eq!(world.get::<Position>(old), Some(&Position(3)));
+    assert_eq!(world.get::<Health>(old), Some(&Health(10)));
+
+    world.destroy(old);
+    let fresh = world.create();
+    assert_eq!(fresh.slot, old.slot);
+    assert_ne!(fresh.generation, old.generation);
+    assert_eq!(world.get::<Position>(fresh), None);
+    assert_eq!(world.get::<Health>(fresh), None);
+
+    world.add(fresh, Position(7)).unwrap();
+    world.add(fresh, Health(20)).unwrap();
+    assert_eq!(world.get::<Position>(fresh), Some(&Position(7)));
+    assert_eq!(world.get::<Health>(fresh), Some(&Health(20)));
+    assert_eq!(world.get::<Position>(old), None);
+    assert_eq!(world.get::<Health>(old), None);
 }

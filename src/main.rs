@@ -1,3 +1,9 @@
+use std::{
+    any::{Any, TypeId},
+    collections::HashMap,
+    sync::atomic::{AtomicU64, Ordering},
+};
+
 fn main() {
     println!("Hello, world!");
 }
@@ -42,7 +48,7 @@ impl<T> Pool<T> {
         Some(&mut self.values[i])
     }
 
-    fn entites(&self) -> &[Entity] {
+    fn entities(&self) -> &[Entity] {
         &self.entities
     }
 
@@ -86,5 +92,179 @@ impl<T> Pool<T> {
         }
 
         Some(removed)
+    }
+}
+
+struct Slot {
+    generation: u64,
+    is_alive: bool,
+}
+
+struct EntityManager {
+    world: u64,
+    entities: Vec<Slot>,
+    free_slots: Vec<usize>,
+}
+
+impl EntityManager {
+    fn new() -> Self {
+        static NEXT_WORLD: AtomicU64 = AtomicU64::new(0);
+        let world = NEXT_WORLD
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .expect("world IDs exhausted");
+        Self {
+            world,
+            entities: Vec::new(),
+            free_slots: Vec::new(),
+        }
+    }
+
+    fn create(&mut self) -> Entity {
+        let slot = if let Some(slot) = self.free_slots.pop() {
+            self.entities[slot].is_alive = true;
+            slot
+        } else {
+            let slot = self.entities.len();
+            self.entities.push(Slot {
+                generation: 0,
+                is_alive: true,
+            });
+            slot
+        };
+        Entity {
+            world: self.world,
+            slot,
+            generation: self.entities[slot].generation,
+        }
+    }
+
+    fn is_alive(&self, entity: Entity) -> bool {
+        entity.world == self.world
+            && self
+                .entities
+                .get(entity.slot)
+                .is_some_and(|slot| slot.is_alive && slot.generation == entity.generation)
+    }
+
+    fn destroy(&mut self, entity: Entity) {
+        if !self.is_alive(entity) {
+            return;
+        }
+        let slot = &mut self.entities[entity.slot];
+        slot.is_alive = false;
+        if let Some(next) = slot.generation.checked_add(1) {
+            slot.generation = next;
+            self.free_slots.push(entity.slot);
+        }
+    }
+}
+
+trait ErasedPool: Any {
+    fn remove_entity(&mut self, entity: Entity);
+}
+
+impl<T: 'static> ErasedPool for Pool<T> {
+    fn remove_entity(&mut self, entity: Entity) {
+        self.remove(entity);
+    }
+}
+
+#[derive(Debug)]
+struct DeadEntity;
+
+struct World {
+    entities: EntityManager,
+    pools: HashMap<TypeId, Box<dyn ErasedPool>>,
+}
+
+impl World {
+    fn new() -> Self {
+        Self {
+            entities: EntityManager::new(),
+            pools: HashMap::new(),
+        }
+    }
+
+    fn create(&mut self) -> Entity {
+        self.entities.create()
+    }
+
+    fn is_alive(&self, entity: Entity) -> bool {
+        self.entities.is_alive(entity)
+    }
+
+    fn destroy(&mut self, entity: Entity) {
+        if !self.is_alive(entity) {
+            return;
+        }
+
+        for pool in self.pools.values_mut() {
+            pool.remove_entity(entity);
+        }
+
+        self.entities.destroy(entity);
+    }
+
+    fn add<T: 'static>(&mut self, entity: Entity, value: T) -> Result<(), DeadEntity> {
+        if !self.is_alive(entity) {
+            return Err(DeadEntity);
+        }
+
+        let entry = self
+            .pools
+            .entry(TypeId::of::<T>())
+            .or_insert_with(|| Box::new(Pool::<T>::new()));
+        let pool: &mut dyn Any = entry.as_mut();
+        pool.downcast_mut::<Pool<T>>()
+            .expect("component type must match its pool")
+            .add(entity, value);
+        Ok(())
+    }
+
+    fn get<T: 'static>(&self, entity: Entity) -> Option<&T> {
+        if !self.is_alive(entity) {
+            return None;
+        }
+
+        let entry = self.pools.get(&TypeId::of::<T>())?;
+        let pool: &dyn Any = entry.as_ref();
+        pool.downcast_ref::<Pool<T>>()
+            .expect("component type must match its pool")
+            .get(entity)
+    }
+
+    fn get_mut<T: 'static>(&mut self, entity: Entity) -> Option<&mut T> {
+        if !self.is_alive(entity) {
+            return None;
+        }
+
+        let entry = self.pools.get_mut(&TypeId::of::<T>())?;
+        let pool: &mut dyn Any = entry.as_mut();
+        pool.downcast_mut::<Pool<T>>()
+            .expect("component type must match its pool")
+            .get_mut(entity)
+    }
+
+    fn has<T: 'static>(&self, entity: Entity) -> bool {
+        self.get::<T>(entity).is_some()
+    }
+
+    fn remove<T: 'static>(&mut self, entity: Entity) -> Result<Option<T>, DeadEntity> {
+        if !self.is_alive(entity) {
+            return Err(DeadEntity);
+        }
+
+        let entry = self.pools.get_mut(&TypeId::of::<T>());
+
+        match entry {
+            None => Ok(None),
+            Some(entry) => {
+                let pool: &mut dyn Any = entry.as_mut();
+                let pool = pool
+                    .downcast_mut::<Pool<T>>()
+                    .expect("component type must match its pool");
+                Ok(pool.remove(entity))
+            }
+        }
     }
 }
