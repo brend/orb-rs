@@ -1,6 +1,158 @@
 use super::{Entity, Pool, World};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
+#[test]
+fn chained_exclusions_preserve_row_order_and_follow_membership_changes() {
+    struct Sleeping;
+    struct Frozen;
+    let mut world = World::new();
+    let entities = [
+        world.create(),
+        world.create(),
+        world.create(),
+        world.create(),
+    ];
+    let [first, asleep, frozen, last] = entities;
+    for (i, entity) in entities.into_iter().enumerate() {
+        world.add(entity, i).unwrap();
+        world.add(entity, 'v').unwrap();
+    }
+    world.add(asleep, Sleeping).unwrap();
+    world.add(frozen, Frozen).unwrap();
+    let matches = |world: &World| {
+        world
+            .query::<(char, usize)>()
+            .without::<Sleeping>()
+            .without::<Frozen>()
+            .map(|(e, c, i)| (e, *c, *i))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(matches(&world), [(first, 'v', 0), (last, 'v', 3)]);
+    world.remove::<Sleeping>(asleep).unwrap();
+    world.add(first, Frozen).unwrap();
+    assert_eq!(matches(&world), [(asleep, 'v', 1), (last, 'v', 3)]);
+}
+
+#[test]
+fn excluding_an_absent_type_preserves_rows_and_a_required_type_excludes_all() {
+    let mut world = World::new();
+    let entity = world.create();
+    world.add(entity, 5_u32).unwrap();
+    assert_eq!(
+        world.query::<(u32,)>().without::<char>().next(),
+        Some((entity, &5))
+    );
+    assert_eq!(world.pools.len(), 1);
+    assert_eq!(
+        world.query::<(u32, u32, u32)>().without::<u32>().next(),
+        None
+    );
+}
+
+#[test]
+fn tuple_queries_return_only_complete_rows_in_requested_order() {
+    let mut world = World::new();
+    let first = world.create();
+    let second = world.create();
+    let partial = world.create();
+    for (entity, value) in [(first, 1_u32), (second, 2), (partial, 3)] {
+        world.add(entity, value).unwrap();
+    }
+    for entity in [first, second, partial] {
+        world.add(entity, 'v').unwrap();
+    }
+    assert_eq!(world.query::<(u32, bool, char)>().next(), None);
+    for entity in [second, first] {
+        world.add(entity, true).unwrap();
+    }
+    assert_eq!(
+        world.query::<(u32, bool, char)>().collect::<Vec<_>>(),
+        [(second, &2, &true, &'v'), (first, &1, &true, &'v')]
+    );
+    world.remove::<char>(second).unwrap();
+    assert_eq!(
+        world.query::<(char, u32, bool)>().collect::<Vec<_>>(),
+        [(first, &'v', &1, &true)]
+    );
+    assert_eq!(world.query::<(bool,)>().count(), 2);
+    assert_eq!(world.query::<(bool, bool)>().count(), 2);
+    assert_eq!(world.query::<(bool, bool, bool)>().count(), 2);
+}
+
+#[test]
+fn query1_yields_current_components_after_removal_and_replacement() {
+    let mut world = World::new();
+    assert_eq!(world.query1::<char>().next(), None);
+    assert!(world.pools.is_empty());
+
+    let removed = world.create();
+    let kept = world.create();
+    world.add(removed, 'a').unwrap();
+    world.add(kept, 'b').unwrap();
+    world.destroy(removed);
+    world.add(kept, 'c').unwrap();
+    assert_eq!(world.query1::<char>().collect::<Vec<_>>(), [(kept, &'c')]);
+    world.remove::<char>(kept).unwrap();
+    assert_eq!(world.query1::<char>().next(), None);
+}
+
+#[test]
+fn query2_joins_by_entity_and_preserves_requested_type_order() {
+    let mut world = World::new();
+    let only_a = world.create();
+    let both = world.create();
+    let only_b = world.create();
+    let extra_b = world.create();
+    world.add(only_a, 1_u32).unwrap();
+    world.add(both, 2_u32).unwrap();
+    world.add(only_b, 'x').unwrap();
+    world.add(extra_b, 'y').unwrap();
+    world.add(both, 'z').unwrap();
+
+    assert_eq!(
+        world.query2::<u32, char>().collect::<Vec<_>>(),
+        [(both, &2, &'z')]
+    );
+    assert_eq!(
+        world.query2::<char, u32>().collect::<Vec<_>>(),
+        [(both, &'z', &2)]
+    );
+}
+
+#[test]
+fn query2_supports_missing_empty_and_repeated_pools() {
+    let mut world = World::new();
+    let entity = world.create();
+    world.add(entity, 5_u32).unwrap();
+    assert_eq!(world.query2::<u32, char>().next(), None);
+    assert_eq!(world.query2::<char, u32>().next(), None);
+    assert_eq!(world.pools.len(), 1);
+    assert_eq!(world.query2::<u32, u32>().next(), Some((entity, &5, &5)));
+
+    world.add(entity, 'v').unwrap();
+    world.remove::<char>(entity).unwrap();
+    assert_eq!(world.query2::<u32, char>().next(), None);
+}
+
+#[test]
+fn query2_visits_matches_in_the_smaller_pools_dense_order() {
+    let mut world = World::new();
+    let first = world.create();
+    let second = world.create();
+    let extra = world.create();
+    for entity in [first, second, extra] {
+        world.add(entity, 1_u32).unwrap();
+    }
+    for entity in [second, first] {
+        world.add(entity, 'v').unwrap();
+    }
+
+    let mut rows = world.query2::<u32, char>();
+    assert_eq!(rows.next().unwrap().0, second);
+    assert_eq!(rows.next().unwrap().0, first);
+    assert!(rows.next().is_none());
+}
+
 fn entity(slot: usize) -> Entity {
     Entity {
         world: 1,

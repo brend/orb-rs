@@ -177,6 +177,98 @@ struct World {
     pools: HashMap<TypeId, Box<dyn ErasedPool>>,
 }
 
+trait QueryRow {
+    fn entity(&self) -> Entity;
+}
+
+impl<A> QueryRow for (Entity, &A) {
+    fn entity(&self) -> Entity {
+        self.0
+    }
+}
+
+impl<A, B> QueryRow for (Entity, &A, &B) {
+    fn entity(&self) -> Entity {
+        self.0
+    }
+}
+
+impl<A, B, C> QueryRow for (Entity, &A, &B, &C) {
+    fn entity(&self) -> Entity {
+        self.0
+    }
+}
+
+struct QueryIter<'w, I> {
+    world: &'w World,
+    rows: I,
+}
+
+impl<I: Iterator> Iterator for QueryIter<'_, I> {
+    type Item = I::Item;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.rows.next()
+    }
+}
+
+impl<'w, I: Iterator> QueryIter<'w, I>
+where
+    I::Item: QueryRow,
+{
+    fn without<T: 'static>(self) -> QueryIter<'w, impl Iterator<Item = I::Item>> {
+        let excluded = self.world.pool::<T>();
+        QueryIter {
+            world: self.world,
+            rows: self
+                .rows
+                .filter(move |row| !excluded.is_some_and(|pool| pool.has(row.entity()))),
+        }
+    }
+}
+
+trait ReadQuery<'w> {
+    type Row: QueryRow;
+    fn iter(world: &'w World) -> impl Iterator<Item = Self::Row>;
+}
+
+impl<'w, A: 'static> ReadQuery<'w> for (A,) {
+    type Row = (Entity, &'w A);
+
+    fn iter(world: &'w World) -> impl Iterator<Item = Self::Row> {
+        world.query1::<A>()
+    }
+}
+
+impl<'w, A: 'static, B: 'static> ReadQuery<'w> for (A, B) {
+    type Row = (Entity, &'w A, &'w B);
+
+    fn iter(world: &'w World) -> impl Iterator<Item = Self::Row> {
+        world.query2::<A, B>()
+    }
+}
+
+impl<'w, A: 'static, B: 'static, C: 'static> ReadQuery<'w> for (A, B, C) {
+    type Row = (Entity, &'w A, &'w B, &'w C);
+
+    fn iter(world: &'w World) -> impl Iterator<Item = Self::Row> {
+        let pools = world
+            .pool::<A>()
+            .zip(world.pool::<B>())
+            .zip(world.pool::<C>());
+        pools.into_iter().flat_map(|((a, b), c)| {
+            // As in query2, the last requested pool wins ties.
+            let candidates = [c.entities(), b.entities(), a.entities()]
+                .into_iter()
+                .min_by_key(|entities| entities.len())
+                .unwrap();
+            candidates.iter().filter_map(move |&entity| {
+                Some((entity, a.get(entity)?, b.get(entity)?, c.get(entity)?))
+            })
+        })
+    }
+}
+
 impl World {
     fn new() -> Self {
         Self {
@@ -226,11 +318,44 @@ impl World {
             return None;
         }
 
+        self.pool::<T>()?.get(entity)
+    }
+
+    fn pool<T: 'static>(&self) -> Option<&Pool<T>> {
         let entry = self.pools.get(&TypeId::of::<T>())?;
         let pool: &dyn Any = entry.as_ref();
-        pool.downcast_ref::<Pool<T>>()
-            .expect("component type must match its pool")
-            .get(entity)
+        Some(
+            pool.downcast_ref::<Pool<T>>()
+                .expect("component type must match its pool"),
+        )
+    }
+
+    /// Read one, two, or three component types in tuple order.
+    fn query<'w, Q: ReadQuery<'w>>(&'w self) -> QueryIter<'w, impl Iterator<Item = Q::Row>> {
+        QueryIter {
+            world: self,
+            rows: Q::iter(self),
+        }
+    }
+
+    fn query1<T: 'static>(&self) -> impl Iterator<Item = (Entity, &T)> {
+        self.pool::<T>()
+            .into_iter()
+            .flat_map(|pool| pool.entities().iter().copied().zip(&pool.values))
+    }
+
+    fn query2<A: 'static, B: 'static>(&self) -> impl Iterator<Item = (Entity, &A, &B)> {
+        let pools = self.pool::<A>().zip(self.pool::<B>());
+        pools.into_iter().flat_map(|(a, b)| {
+            let candidates = if a.entities().len() < b.entities().len() {
+                a.entities()
+            } else {
+                b.entities()
+            };
+            candidates
+                .iter()
+                .filter_map(move |&entity| Some((entity, a.get(entity)?, b.get(entity)?)))
+        })
     }
 
     fn get_mut<T: 'static>(&mut self, entity: Entity) -> Option<&mut T> {
